@@ -7,6 +7,11 @@
 #include "modules/tof/tof_bridge.hpp"
 #include "modules/tof/alt_hold.hpp"
 
+// === Countermeasure A constants (inserted) ===
+static constexpr int   HOLD_BLEND_UP_TICKS  = 450;
+static constexpr float MAX_DU_DUTY          = 0.03f;
+static constexpr float DUTY_SLEW_PER_SEC    = 0.12f;
+
 // ===== CH5-based Altitude Hold (logging button) =====
 
 /*------------------------------------------------------------------------------
@@ -41,7 +46,7 @@
   ■ログ
     - logging() で 1 サンプルあたり DATANUM 列をメモリに保存。
     - 末尾列として ToF の現在値（mm）を追加済み。
-      → DATANUM は 39（ToF_mm を含む）。
+      → DATANUM は 40（ToF_mm と DutyAvg を含む）。
 
   ■調整パラメータ（本ファイル内）
     - ALT_DEADBAND_MM：±5cm 幅（既定 50）
@@ -62,23 +67,6 @@ static bool     g_tof_stable      = false;
 static constexpr int   ALT_DEADBAND_MM      = 50;    // ±5cm
 static constexpr int   TOF_STABLE_ON_TICKS  = 200;   // 0.5s @400Hz
 static constexpr int   TOF_STABLE_OFF_TICKS = 80;    // 0.2s @400Hz
-
-// --- Crossfade / Safety additions ---
-static float    g_last_duty        = 0.0f;   // 前回 duty（スルーレート用）
-static float    g_vz_ema_mm_s      = 0.0f;   // 垂直速度のEMA [mm/s]
-static uint16_t g_last_z_mm        = 0;      // 前回高さ
-
-static int      g_hold_ramp_ticks  = 0;      // PID出力 漸増カウンタ
-static int      g_hold_blend_ticks = 0;      // 手動→自動 クロスフェード用
-
-static constexpr int   HOLD_RAMP_TICKS   = 200;      // 0.5s @400Hz
-static constexpr int   HOLD_BLEND_TICKS  = 280;      // 0.7s @400Hz
-static constexpr float MAX_DU_DUTY       = 0.05f;    // PID補正上限 ±5% duty
-static constexpr float DUTY_SLEW_PER_SEC = 0.20f;    // 出力スルーレート duty/s
-static constexpr float DUTY_SLEW_STEP    = DUTY_SLEW_PER_SEC / 400.0f;
-
-static constexpr float  CAPTURE_VEL_MAX_MM_S = 150.0f; // 捕捉時の最大垂直速度
-static constexpr float  BASE_BLEND_ALPHA     = 0.20f;  // ベース推力: hover_T と手動のブレンド率
 
 
 
@@ -127,7 +115,7 @@ uint16_t LogdataCounter=0;
 uint8_t Logflag=0;
 volatile uint8_t Logoutputflag=0;
 float Log_time=0.0;
-const uint8_t DATANUM=39; //Log Data Number
+const uint8_t DATANUM=40; //Log Data Number
 const uint32_t LOGDATANUM=48000;
 float Logdata[LOGDATANUM]={0.0};
 
@@ -502,13 +490,6 @@ float r_ref = Rref;
 uint16_t z_mm = 0;
 const bool z_ok = tof_read_valid(&z_mm);
 g_z_log = z_mm;
-// 垂直速度の簡易EMA（zが有効なときのみ更新）
-if (z_ok) {
-  float vz_inst = ((int)z_mm - (int)g_last_z_mm) * 400.0f; // mm/s
-  g_vz_ema_mm_s = 0.9f * g_vz_ema_mm_s + 0.1f * vz_inst;
-  g_last_z_mm = z_mm;
-}
-
 
 // === Manual baseline thrust from throttle (same as "manual" base) ===
 {
@@ -533,24 +514,18 @@ if (z_ok) {
 // === CH5 (logging) state ===
 const int ch5_now = (Chdata[4] > (int)((CH5MAX+CH5MIN)*0.5)) ? 1 : 0;
 
-
 // Rising edge: start hold (capture SP & base thrust)
 // 仕様: 手順(2) CH5 ON でホールド開始（SP=ToF）
 if (g_ch5_prev == 0 && ch5_now == 1) {
-  if (z_ok && g_tof_stable && (g_vz_ema_mm_s < CAPTURE_VEL_MAX_MM_S) && (g_vz_ema_mm_s > -CAPTURE_VEL_MAX_MM_S)) {
-    g_hold_sp_mm = z_mm;
-    const float hover_T = BATTERY_VOLTAGE * Flight_duty;
-    // ベース推力は hover_T と現T_ref のブレンド（段差低減）
-    g_hold_Tref_base = (1.0f - BASE_BLEND_ALPHA) * hover_T + BASE_BLEND_ALPHA * T_ref;
+  if (z_ok && g_tof_stable) {
+    g_hold_sp_mm     = z_mm;
+    g_hold_Tref_base = T_ref;  // capture current manual thrust
     g_alt_hold_active = true;
-    g_hold_ramp_ticks = 0;
-    g_hold_blend_ticks = 0;
     s_altpid.reset();
   } else {
     g_alt_hold_active = false;
   }
 }
-
 // Falling edge: stop hold (back to manual)
 // 仕様: 手順(3) CH5 OFF でホールド解除→手動復帰
 if (g_ch5_prev == 1 && ch5_now == 0) {
@@ -559,63 +534,25 @@ if (g_ch5_prev == 1 && ch5_now == 0) {
 }
 g_ch5_prev = ch5_now;
 
-
-// === If holding, output = crossfade(manual, controller) ===
+// === If holding, override T_ref with altitude PID around captured baseline ===
 if (g_alt_hold_active && z_ok && g_tof_stable) {
-  // Controller side（duty_ctrl）
   uint16_t sp = g_hold_sp_mm;
   if ((int)z_mm > (int)sp - ALT_DEADBAND_MM && (int)z_mm < (int)sp + ALT_DEADBAND_MM) {
     sp = z_mm; // deadband: zero error
   }
-  float du_duty = s_altpid.update(sp, z_mm, kCTRL_DT); // du as duty increment
-  // ramp-in & clamp
-  float ramp = (g_hold_ramp_ticks < HOLD_RAMP_TICKS) ? (float)g_hold_ramp_ticks / (float)HOLD_RAMP_TICKS : 1.0f;
-  if (g_hold_ramp_ticks < HOLD_RAMP_TICKS) g_hold_ramp_ticks++;
-  du_duty *= ramp;
-  if (du_duty >  MAX_DU_DUTY) du_duty =  MAX_DU_DUTY;
-  if (du_duty < -MAX_DU_DUTY) du_duty = -MAX_DU_DUTY;
-
-  float duty_ctrl = g_hold_Tref_base / BATTERY_VOLTAGE + du_duty;
-  float duty_min = Disable_duty, duty_max = 0.95f;
-  if (duty_ctrl < duty_min) duty_ctrl = duty_min;
-  if (duty_ctrl > duty_max) duty_ctrl = duty_max;
-
-  // Manual side（duty_manual）
-  float thr_span = (float)(CH3MAX - CH3MIN);
-  float thr_norm = ((float)Chdata[2] - (float)CH3MIN) / (thr_span > 1.0f ? thr_span : 1.0f);
-  if (thr_norm < 0.0f) thr_norm = 0.0f;
-  if (thr_norm > 1.0f) thr_norm = 1.0f;
-  float duty_manual = 0.6f * thr_norm;
-  if (duty_manual < duty_min) duty_manual = duty_min;
-  if (duty_manual > duty_max) duty_manual = duty_max;
-
-  // Crossfade: w goes 0→1 after CH5 ON
-  float w = (g_hold_blend_ticks < HOLD_BLEND_TICKS) ? (float)g_hold_blend_ticks / (float)HOLD_BLEND_TICKS : 1.0f;
-  if (g_hold_blend_ticks < HOLD_BLEND_TICKS) g_hold_blend_ticks++;
-
-  float duty_cmd = (1.0f - w) * duty_manual + w * duty_ctrl;
-
-  // Slew-limit & apply
-  float delta = duty_cmd - g_last_duty;
-  if (delta > DUTY_SLEW_STEP) delta = DUTY_SLEW_STEP;
-  if (delta < -DUTY_SLEW_STEP) delta = -DUTY_SLEW_STEP;
-  g_last_duty += delta;
-
-  T_ref = g_last_duty * BATTERY_VOLTAGE;
-} else {
-  // Manual path: keep last_duty in sync & reset blend for next time
-  float thr_span = (float)(CH3MAX - CH3MIN);
-  float thr_norm = ((float)Chdata[2] - (float)CH3MIN) / (thr_span > 1.0f ? thr_span : 1.0f);
-  if (thr_norm < 0.0f) thr_norm = 0.0f;
-  if (thr_norm > 1.0f) thr_norm = 1.0f;
-  float duty_manual = 0.6f * thr_norm;
-  float duty_min = Disable_duty, duty_max = 0.95f;
-  if (duty_manual < duty_min) duty_manual = duty_min;
-  if (duty_manual > duty_max) duty_manual = duty_max;
-  g_last_duty = duty_manual;
-  g_hold_blend_ticks = 0;
-  T_ref = g_last_duty * BATTERY_VOLTAGE;
+  const float du = s_altpid.update(sp, z_mm, kCTRL_DT); // du = duty correction
+  float tref_v = g_hold_Tref_base + du * BATTERY_VOLTAGE;
+  // clamp into safe range
+  const float duty = tref_v / BATTERY_VOLTAGE;
+  const float duty_min = Disable_duty;
+  const float duty_max = 0.95f;
+  float duty_clamped = duty;
+  if (duty_clamped < duty_min) duty_clamped = duty_min;
+  if (duty_clamped > duty_max) duty_clamped = duty_max;
+  T_ref = duty_clamped * BATTERY_VOLTAGE;
 }
+
+
 
 float p_err = p_ref - p_rate;
 float q_err = q_ref - q_rate;
@@ -805,6 +742,11 @@ void logging(void)
       Logdata[LogdataCounter++]=T_ref;                    //37
       Logdata[LogdataCounter++]=Acc_norm;                 //38
       Logdata[LogdataCounter++] = (float)g_z_log;
+      {
+        float duty_avg = (FR_duty + FL_duty + RR_duty + RL_duty) * 0.25f;
+        Logdata[LogdataCounter++] = duty_avg;              // DutyAvg (mean of 4 motors)
+      }
+
 
    
     }
